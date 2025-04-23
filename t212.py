@@ -5,6 +5,7 @@ import time
 import argparse
 from pprint import pprint
 from bs4 import BeautifulSoup
+import random
 
 class Trading212API:
     BASE_URL = "https://live.trading212.com/api/v0/"
@@ -97,7 +98,7 @@ class Trading212API:
             return instruments
 
         for instrument in instruments:
-            if instrument.get("name") == name:
+            if instrument.get("name").lower() == name:
                 return instrument.get("ticker")
 
         return {"error": "Instrument not found", "name": name}
@@ -127,17 +128,30 @@ class Trading212API:
         if current_pie.get("settings", {}).get("goal", 0) == None:
             current_pie["settings"]["goal"] = 0
         
+        # assert if the sum of updated_instrument_shares is 1, return error if not
+        total_percentage = sum(updated_instrument_shares.values())
+        if total_percentage != 1:
+            return {"error": "The sum of instrument shares must be 1."}
+
         # Prepare the payload with updated instrument shares
         payload = {
             "dividendCashAction": current_pie.get("settings", {}).get("dividendCashAction", "REINVEST"),
             #"endDate": current_pie.get("settings", {}).get("endDate", "2019-08-24T14:15:22Z"),
-            "endDate": "2019-08-24T14:15:22Z",
+            "endDate": "2999-08-24T14:15:22Z",
             "goal": current_pie.get("settings", {}).get("goal", 0),
             "icon": current_pie.get("settings", {}).get("icon", "string"),
             "instrumentShares": instrument_shares,
             "name": current_pie.get("settings", {}).get("name", "string")
         }
-        print( payload)
+
+        # Modify the pie name to include or update a random number
+        if "_" not in payload["name"]:
+            payload["name"] += f"_{random.randint(1000, 9999)}"
+        else:
+            base_name, _ = payload["name"].rsplit("_", 1)
+            payload["name"] = f"{base_name}_{random.randint(1000, 9999)}"
+
+        print(payload)
         # Update the pie with the new payload
         response_update = self.make_request("POST", url_get_pie, 
                                             headers={**self.headers, "Content-Type": "application/json"}, 
@@ -148,6 +162,73 @@ class Trading212API:
         else:
             print(response_update)
             return {"error": response_update.status_code, "message": response_update.text}
+
+class Pie:
+    def __init__(self, api_client: Trading212API):
+        self.api_client = api_client
+        self.tickers = {}
+
+    def add_ticker(self, ticker, percentage):
+        if ticker in self.tickers:
+            self.tickers[ticker] += percentage
+        else:
+            self.tickers[ticker] = percentage
+
+    def normalize_percentages(self):
+        total_percentage = sum(self.tickers.values())
+        for ticker in self.tickers:
+            self.tickers[ticker] = round((self.tickers[ticker] / total_percentage), 5)
+
+        # Adjust to ensure the total percentage is exactly 1
+        total_percentage = sum(self.tickers.values())
+        if total_percentage != 1:
+            difference = 1 - total_percentage
+            # Distribute the difference to the first ticker
+            first_ticker = next(iter(self.tickers))
+            self.tickers[first_ticker] += difference
+
+    def distribute_remaining_percentage(self, remaining_percentage):
+        num_tickers = len(self.tickers)
+        if num_tickers > 0:
+            even_share = remaining_percentage / num_tickers
+            for ticker in self.tickers:
+                self.tickers[ticker] += even_share
+
+    def build_from_csv(self, csv_file):
+        import csv
+
+        remaining_percentage = 0
+        try:
+            with open(csv_file, "r") as infile:
+                reader = csv.DictReader(infile)
+                for row in reader:
+                    name = row["ConstituentName"].lower()
+                    percentage = float(row["IndexWeight"])
+                    ticker = self.api_client.search_ticker_by_name(name)
+
+                    if "error" in ticker:
+                        remaining_percentage += percentage
+                    else:
+                        self.add_ticker(ticker, percentage)
+
+            if remaining_percentage > 0:
+                self.distribute_remaining_percentage(remaining_percentage)
+
+            self.normalize_percentages()
+        except Exception as e:
+            print(f"Error building pie from CSV: {e}")
+
+    def update_pie_on_trading212(self):
+        pies = self.api_client.get_pies()
+        if pies and isinstance(pies, list) and len(pies) > 0:
+            first_pie_id = pies[0].get("id")
+            if first_pie_id:
+                update_response = self.api_client.update_pie(first_pie_id, self.tickers)
+                print("Pie updated on Trading212:", update_response)
+            else:
+                print("First pie ID not found.")
+        else:
+            print("No pies found on Trading212.")
 
 class MorningstarScraper:
     BASE_URL = "https://indexes.morningstar.com/api/index-details/related-documents?indexId=F00001JSYD&portfolioId=3270596"
@@ -206,7 +287,7 @@ class MorningstarScraper:
         import csv
         import string
 
-        strings_to_remove = [", Inc", "Corporation", "Corp", "Common Stock", "Ltd", "NV", "PLC", "S.A.", "S.A.S.", "S.A.R.L.", "S.A.R.L.U.", "S.C.A.", "S.C.S.", "S.C.I.", "S.C.I.E.", "S.C.I.E.S.", "S.C.I.E.U.", "S.C.I.E.U.S.", "S.C.I.E.U.S.A.", "S.C.I.E.U.S.A.R.L.U."]
+        strings_to_remove = ["Inc", "Corporation", "Corp", "Common Stock", "Ltd", "NV ", "PLC", "S.A.", " Bearer Form", "Stocks", "Shares", "Holding"]
         punctuation_table = str.maketrans("", "", string.punctuation)
         print(f"Cleaning CSV file: {csv_file}")
 
@@ -223,7 +304,7 @@ class MorningstarScraper:
                     for string in strings_to_remove:
                         cleaned_name = cleaned_name.replace(string, "")
                     cleaned_name = cleaned_name.translate(punctuation_table)
-                    row["ConstituentName"] = cleaned_name.strip()
+                    row["ConstituentName"] = cleaned_name.strip().lower()
                     writer.writerow(row)
 
             return {"message": f"Cleaned CSV saved as {output_file}."}
@@ -249,10 +330,15 @@ class MorningstarScraper:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Trading212 and Morningstar Utilities")
     parser.add_argument("--download_csv", action="store_true", help="Download the Full Holdings CSV from Morningstar.")
+    parser.add_argument("--test_pie", action="store_true", help="Download the Full Holdings CSV from Morningstar.")
     args = parser.parse_args()
 
+    # Replace 'your_auth_token_here' with your actual authorization token
+    auth_token = "22549399ZmobHVakUquyTAQEKhmAgJFCfAVIf"
+    api_client = Trading212API(auth_token)
+    scraper = MorningstarScraper()
+
     if args.download_csv:
-        scraper = MorningstarScraper()
         full_holdings_link = scraper.get_full_holdings_link()
 
         if isinstance(full_holdings_link, dict) and "error" in full_holdings_link:
@@ -262,10 +348,27 @@ if __name__ == "__main__":
             download_response = scraper.clean_constituent_names()
             names = scraper.get_constituent_names()
             print(names)
-    else:
-        # Replace 'your_auth_token_here' with your actual authorization token
-        auth_token = "22549399ZmobHVakUquyTAQEKhmAgJFCfAVIf"
-        api_client = Trading212API(auth_token)
+
+            # Search for constituent names in Trading212 instruments
+            for name in names:
+                ticker = api_client.search_ticker_by_name(name)
+                if "error" in ticker:
+                    print(f"Error finding ticker for {name}: {ticker}")
+                else:
+                    print(f"Ticker for {name}: {ticker}")
+
+            # Create a Pie instance and build it from the CSV
+            pie = Pie(api_client)
+            pie.build_from_csv("cleaned_holdings.csv")
+            pie.update_pie_on_trading212()
+
+            # Print the resulting tickers and their percentages
+            full_percentage = sum(pie.tickers.values())
+            print(f"Full percentage: {full_percentage}")
+            print("Generated Pie:")
+            for ticker, percentage in pie.tickers.items():
+                print(f"{ticker}: {percentage}")
+    elif args.test_pie:
 
         # Fetch and print pies
         pies = api_client.get_pies()
