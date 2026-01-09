@@ -105,6 +105,10 @@ class Trading212API:
         :param max_age_hours: Maximum age of cached file in hours before refresh (default 24).
         :return: A list of instruments or an error message.
         """
+        # Return from memory cache if available
+        if self._instruments_cache is not None:
+            return self._instruments_cache
+            
         json_file_path = "instruments.json"
         
         if store == 'json':
@@ -114,16 +118,11 @@ class Trading212API:
                 if file_age_hours < max_age_hours:
                     with open(json_file_path, "r") as file:
                         instruments = json.load(file)
-                        # Only print once per session using instance cache
-                        if self._instruments_cache is None:
-                            print(f"Using cached instruments.json ({len(instruments)} instruments, {file_age_hours:.1f}h old)")
-                            self._instruments_cache = instruments
+                        print(f"Using cached instruments.json ({len(instruments)} instruments, {file_age_hours:.1f}h old)")
+                        self._instruments_cache = instruments
                         return instruments
                 else:
                     print(f"instruments.json is {file_age_hours:.1f}h old (max {max_age_hours}h), refreshing...")
-
-        elif self._instruments_cache is not None:
-            return self._instruments_cache
 
         url = f"{self.BASE_URL}equity/metadata/instruments"
         print("Fetching fresh instruments list from API...")
@@ -132,14 +131,14 @@ class Trading212API:
         if response.status_code == 200:
             instruments = response.json()
             print(f"Downloaded {len(instruments)} instruments from API")
+            
+            # Always cache to memory
+            self._instruments_cache = instruments
 
             if store == 'json':
                 with open(json_file_path, "w") as file:
                     json.dump(instruments, file)
                 print(f"Saved to {json_file_path}")
-
-            else:
-                self._instruments_cache = instruments
 
             return instruments
         else:
@@ -322,7 +321,9 @@ class Trading212API:
                                             json=payload)
 
         if response_update.status_code == 200:
-            return response_update.json()
+            result = response_update.json()
+            result["_diff_data"] = csv_diff_data  # Include diff data for notifications
+            return result
         else:
             print(response_update)
             return {"error": response_update.status_code, "message": response_update.text}
@@ -507,11 +508,58 @@ class Pie:
                 api_shares = self.get_api_format()
                 update_response = self.api_client.update_pie(pie_id, api_shares)
                 if "error" in update_response:
+                    # Send error notification
+                    self.api_client.send_message_via_telegram(
+                        f"❌ Failed to update pie {pie_id}: {update_response}",
+                        self.api_client.telegram_token,
+                        self.api_client.telegram_chat_id
+                    )
                     raise Exception(f"Failed to update pie on Trading212: {update_response}")
                 elif "status" in update_response and update_response["status"] == "unchanged":
                     print("The pie already matches the provided instrument shares.")
+                    # No Telegram notification for unchanged pies
                 else:
                     print("Pie updated on Trading212")
+                    # Build detailed change summary for Telegram
+                    ticker_count = len(self.tickers)
+                    diff_data = update_response.get("_diff_data", [])
+                    
+                    # Build change summary
+                    added = [d for d in diff_data if d["ExpectedShare"] == 0]
+                    removed = [d for d in diff_data if d["New_Shares"] == 0]
+                    changed = [d for d in diff_data if d["ExpectedShare"] != 0 and d["New_Shares"] != 0]
+                    
+                    msg_parts = [f"✅ Pie {pie_id} updated successfully!", f"📊 {ticker_count} instruments allocated"]
+                    
+                    if added:
+                        msg_parts.append(f"\n➕ Added ({len(added)}):")
+                        for d in added[:5]:  # Limit to 5
+                            msg_parts.append(f"  {d['Ticker']}: {d['New_Shares']:.2%}")
+                        if len(added) > 5:
+                            msg_parts.append(f"  ...and {len(added)-5} more")
+                    
+                    if removed:
+                        msg_parts.append(f"\n➖ Removed ({len(removed)}):")
+                        for d in removed[:5]:
+                            msg_parts.append(f"  {d['Ticker']}")
+                        if len(removed) > 5:
+                            msg_parts.append(f"  ...and {len(removed)-5} more")
+                    
+                    if changed:
+                        msg_parts.append(f"\n🔄 Changed ({len(changed)}):")
+                        for d in changed[:10]:  # Limit to 10
+                            old_pct = d['ExpectedShare']
+                            new_pct = d['New_Shares']
+                            arrow = "↑" if new_pct > old_pct else "↓"
+                            msg_parts.append(f"  {d['Ticker']}: {old_pct:.2%} {arrow} {new_pct:.2%}")
+                        if len(changed) > 10:
+                            msg_parts.append(f"  ...and {len(changed)-10} more")
+                    
+                    self.api_client.send_message_via_telegram(
+                        "\n".join(msg_parts),
+                        self.api_client.telegram_token,
+                        self.api_client.telegram_chat_id
+                    )
             else:
                 raise Exception(f"No pie found with ID: {pie_id}, pies: {pies}")
         else:
