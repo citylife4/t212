@@ -3,29 +3,67 @@ import os
 import json
 import time
 import argparse
+import base64
 from pprint import pprint
 from bs4 import BeautifulSoup
 import random
 import configparser
 import asyncio
-from telegram import Bot
+import csv
+import string
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+
+# Optional telegram support
+try:
+    from telegram import Bot
+    TELEGRAM_AVAILABLE = True
+except ImportError:
+    TELEGRAM_AVAILABLE = False
+    print("Warning: telegram module not installed. Telegram notifications disabled.")
 
 class Trading212API:
-    BASE_URL = "https://live.trading212.com/api/v0/"
-    #BASE_URL = "https://demo.trading212.com/api/v0/"
+    LIVE_BASE_URL = "https://live.trading212.com/api/v0/"
+    DEMO_BASE_URL = "https://demo.trading212.com/api/v0/"
     
-    def __init__(self, auth_token, telegram_token=None, telegram_chat_id=None):
+    def __init__(self, auth_token, telegram_token=None, telegram_chat_id=None, 
+                 use_demo=False, telegram_enabled=True, ticker_overrides=None):
         """
         Initialize the API client with an authorization token.
-        :param auth_token: The authorization token obtained from Trading 212.
+        :param auth_token: The authorization token (api_key:api_secret format or pre-encoded).
+        :param telegram_token: Telegram bot token for notifications.
+        :param telegram_chat_id: Telegram chat ID for notifications.
+        :param use_demo: If True, use demo API instead of live.
+        :param telegram_enabled: If False, disable all Telegram notifications.
+        :param ticker_overrides: Dict of name -> ticker manual mappings.
         """
         self.auth_token = auth_token
-        self.headers = {
-            "Authorization": self.auth_token
-        }
+        
+        # Handle Basic authentication with Base64 encoding
+        # If token contains ':', it's in api_key:api_secret format and needs encoding
+        if ':' in auth_token:
+            encoded_credentials = base64.b64encode(auth_token.encode('utf-8')).decode('utf-8')
+            self.headers = {
+                "Authorization": f"Basic {encoded_credentials}"
+            }
+        else:
+            # Legacy format - use as-is
+            self.headers = {
+                "Authorization": auth_token
+            }
+        
         self._instruments_cache = None
         self.telegram_token = telegram_token
         self.telegram_chat_id = telegram_chat_id
+        self.use_demo = use_demo
+        self.telegram_enabled = telegram_enabled
+        self.ticker_overrides = ticker_overrides or {}
+        
+        # Set BASE_URL based on mode
+        self.BASE_URL = self.DEMO_BASE_URL if use_demo else self.LIVE_BASE_URL
+        
+        mode = "DEMO" if use_demo else "LIVE"
+        print(f"Trading212API initialized in {mode} mode")
+        print(f"Telegram notifications: {'enabled' if telegram_enabled else 'disabled'}")
 
 
     def make_request(self, method, url, **kwargs):
@@ -59,32 +97,46 @@ class Trading212API:
         else:
             return {"error": response.status_code, "message": response.text}
 
-    def get_instruments(self, store=None):
+    def get_instruments(self, store='json', max_age_hours=24):
         """
         Fetch the list of instruments from the Trading 212 API.
         Cache the result to avoid multiple API calls or store in a JSON file if specified.
         :param store: Specify 'json' to store the result in a JSON file.
+        :param max_age_hours: Maximum age of cached file in hours before refresh (default 24).
         :return: A list of instruments or an error message.
         """
+        json_file_path = "instruments.json"
+        
         if store == 'json':
-            json_file_path = "instruments.json"
-            # Check if the JSON file already exists
+            # Check if the JSON file exists and is not too old
             if os.path.exists(json_file_path):
-                with open(json_file_path, "r") as file:
-                    return json.load(file)
+                file_age_hours = (time.time() - os.path.getmtime(json_file_path)) / 3600
+                if file_age_hours < max_age_hours:
+                    with open(json_file_path, "r") as file:
+                        instruments = json.load(file)
+                        # Only print once per session using instance cache
+                        if self._instruments_cache is None:
+                            print(f"Using cached instruments.json ({len(instruments)} instruments, {file_age_hours:.1f}h old)")
+                            self._instruments_cache = instruments
+                        return instruments
+                else:
+                    print(f"instruments.json is {file_age_hours:.1f}h old (max {max_age_hours}h), refreshing...")
 
         elif self._instruments_cache is not None:
             return self._instruments_cache
 
         url = f"{self.BASE_URL}equity/metadata/instruments"
+        print("Fetching fresh instruments list from API...")
         response = self.make_request("GET", url, headers=self.headers)
 
         if response.status_code == 200:
             instruments = response.json()
+            print(f"Downloaded {len(instruments)} instruments from API")
 
             if store == 'json':
                 with open(json_file_path, "w") as file:
                     json.dump(instruments, file)
+                print(f"Saved to {json_file_path}")
 
             else:
                 self._instruments_cache = instruments
@@ -96,19 +148,46 @@ class Trading212API:
     def search_ticker_by_name(self, name):
         """
         Search for a ticker by the instrument name.
+        First checks ticker_overrides config, then searches API.
         :param name: The name of the instrument to search for.
         :return: The ticker of the instrument or an error message if not found.
         """
+        # Check ticker overrides first
+        name_lower = name.lower().strip()
+        if name_lower in self.ticker_overrides:
+            override_ticker = self.ticker_overrides[name_lower]
+            print(f"Using ticker override for '{name}': {override_ticker}")
+            return override_ticker
+        
         instruments = self.get_instruments()
 
         if "error" in instruments:
             return instruments
-
+        
+        list_of_instruments = []
         for instrument in instruments:
-            if instrument.get("name").lower() == name:
-                return instrument.get("ticker")
+            if instrument.get("name").lower() == name_lower:
+                list_of_instruments.append(instrument)
 
-        return {"error": "Instrument not found", "name": name}
+        # get the instrument that as currency code USD
+        if not list_of_instruments:
+            return {"error": "Instrument not found", "name": name}
+        
+        if len(list_of_instruments) == 1:
+            return list_of_instruments[0].get("ticker")
+        
+        # If multiple instruments found, return the one with currency code EUR
+        # or the first one if none has EUR currency code
+        eur_instruments = [instrument for instrument in list_of_instruments if instrument.get("currencyCode") == "EUR"]
+        if eur_instruments:
+            return eur_instruments[0].get("ticker")
+        
+        # Fall back to any instrument with a valid currency code
+        valid_instruments = [instrument for instrument in list_of_instruments if instrument.get("currencyCode") is not None]
+        if not valid_instruments:
+            return {"error": "No instruments found with a valid currency code", "name": name}
+        
+        return valid_instruments[0].get("ticker")
 
     def update_pie(self, pie_id, instrument_shares: dict):
         """
@@ -203,17 +282,17 @@ class Trading212API:
             return {"message": "The pie already matches the provided instrument shares.", "status": "unchanged"}
         # store last instruments in CSV file
         
-        if self.telegram_token and self.telegram_chat_id:
+        #if self.telegram_token and self.telegram_chat_id:
             # Send the CSV file via Telegram
-            self.send_message_via_telegram("Pie update request for Trading212",
-                                        self.telegram_token,
-                                        self.telegram_chat_id)
-            self.send_message_via_telegram(csvString,
-                                        self.telegram_token,
-                                        self.telegram_chat_id)
-            self.send_file_via_telegram(csv_file_path,
-                                        self.telegram_token,
-                                        self.telegram_chat_id)
+         #   self.send_message_via_telegram("Pie update request for Trading212",
+         #                               self.telegram_token,
+         #                               self.telegram_chat_id)
+         #   self.send_message_via_telegram(csvString,
+         #                               self.telegram_token,
+         #                               self.telegram_chat_id)
+         #   self.send_file_via_telegram(csv_file_path,
+         #                               self.telegram_token,
+         #                               self.telegram_chat_id)
         
         # Prepare the payload with updated instrument shares
         payload = {
@@ -249,6 +328,11 @@ class Trading212API:
             return {"error": response_update.status_code, "message": response_update.text}
 
     def send_file_via_telegram(self, file_path, bot_token, chat_id):
+        if not TELEGRAM_AVAILABLE:
+            print("Telegram not available - skipping file send")
+            return
+        if not self.telegram_enabled:
+            return
         try:
             bot = Bot(token=bot_token)
             with open(file_path, 'rb') as file:
@@ -259,6 +343,11 @@ class Trading212API:
 
     # send a message via Telegram
     def send_message_via_telegram(self, message, bot_token, chat_id):
+        if not TELEGRAM_AVAILABLE:
+            print("Telegram not available - skipping message send")
+            return
+        if not self.telegram_enabled:
+            return
         try:
             bot = Bot(token=bot_token)
             asyncio.run(bot.send_message(chat_id=chat_id, text=message))
@@ -266,79 +355,157 @@ class Trading212API:
         except Exception as e:
             print(f"Failed to send message via Telegram: {e}")
 class Pie:
-    def __init__(self, api_client: Trading212API):
+    """
+    Manages pie composition with precise Decimal arithmetic.
+    Uses higher internal precision (8dp) and rounds to API precision (default 4dp) only at output.
+    """
+    
+    def __init__(self, api_client: Trading212API, decimal_precision=4):
         self.api_client = api_client
-        self.rounding = 5
-        self.tickers = {}
+        self.decimal_precision = decimal_precision  # Final precision for API
+        self.internal_precision = 8  # Higher internal precision
+        self.tickers = {}  # Stores Decimal values
 
     def add_ticker(self, ticker, percentage):
+        """Add or accumulate ticker percentage using Decimal."""
+        if not isinstance(percentage, Decimal):
+            percentage = Decimal(str(percentage))
+        
         if ticker in self.tickers:
             self.tickers[ticker] += percentage
         else:
             self.tickers[ticker] = percentage
 
     def normalize_percentages(self):
-        total_percentage = sum(self.tickers.values())
+        """
+        Normalize percentages to sum exactly to 1 using precise Decimal arithmetic.
+        Applies adjustment to largest ticker to ensure exact sum.
+        """
+        if not self.tickers:
+            return
+        
+        total = sum(self.tickers.values())
+        if total == 0:
+            return
+        
+        # Normalize each ticker
+        quantize_internal = Decimal(10) ** -self.internal_precision
         for ticker in self.tickers:
-            self.tickers[ticker] = round((self.tickers[ticker] / total_percentage), self.rounding )
-
-        # Adjust to ensure the total percentage is exactly 1
-        total_percentage = sum(self.tickers.values())
-        if total_percentage != 1:
-            difference = 1 - total_percentage
-            # Distribute the difference to the first ticker
+            self.tickers[ticker] = (self.tickers[ticker] / total).quantize(
+                quantize_internal, rounding=ROUND_DOWN
+            )
+        
+        # Calculate current sum and adjust largest ticker
+        current_sum = sum(self.tickers.values())
+        difference = Decimal('1') - current_sum
+        
+        if difference != 0:
+            # Add difference to the largest ticker for minimal relative impact
+            largest_ticker = max(self.tickers, key=self.tickers.get)
+            self.tickers[largest_ticker] += difference
+        
+        # Verify sum
+        final_sum = sum(self.tickers.values())
+        if final_sum != Decimal('1'):
+            print(f"Warning: Sum after normalization is {final_sum}, applying final correction")
+            # Force correction on first ticker
             first_ticker = next(iter(self.tickers))
-            self.tickers[first_ticker] += round(difference, self.rounding)
-        
-        total_percentage = sum(self.tickers.values())
-        if total_percentage != 1:
-            raise ValueError(f"Total percentage after adjustment is not 1: {total_percentage}")
-        
+            self.tickers[first_ticker] += Decimal('1') - final_sum
 
     def distribute_remaining_percentage(self, remaining_percentage):
+        """Distribute remaining percentage evenly among existing tickers."""
+        if not isinstance(remaining_percentage, Decimal):
+            remaining_percentage = Decimal(str(remaining_percentage))
+        
         num_tickers = len(self.tickers)
         if num_tickers > 0:
-            even_share = remaining_percentage / num_tickers
+            even_share = remaining_percentage / Decimal(num_tickers)
             for ticker in self.tickers:
                 self.tickers[ticker] += even_share
 
-    def build_from_csv(self, csv_file):
-        import csv
+    def get_api_format(self):
+        """
+        Convert internal Decimal tickers to float dict for API.
+        Rounds to decimal_precision and ensures sum equals exactly 1.
+        """
+        quantize_api = Decimal(10) ** -self.decimal_precision
+        
+        # Round all values to API precision
+        rounded = {}
+        for ticker, value in self.tickers.items():
+            rounded[ticker] = value.quantize(quantize_api, rounding=ROUND_DOWN)
+        
+        # Check sum and adjust
+        current_sum = sum(rounded.values())
+        difference = Decimal('1') - current_sum
+        
+        if difference != 0:
+            # Add difference to largest ticker
+            largest_ticker = max(rounded, key=rounded.get)
+            rounded[largest_ticker] += difference
+        
+        # Convert to float for API
+        result = {ticker: float(value) for ticker, value in rounded.items()}
+        
+        # Final verification
+        final_sum = sum(result.values())
+        print(f"API format sum: {final_sum} (should be 1.0)")
+        
+        return result
 
-        remaining_percentage = 0
+    def build_from_csv(self, csv_file):
+        """Build pie from Morningstar holdings CSV using Decimal arithmetic."""
+        remaining_percentage = Decimal('0')
+        not_found = []
+        
         try:
             with open(csv_file, "r") as infile:
                 reader = csv.DictReader(infile)
                 for row in reader:
                     name = row["ConstituentName"].lower()
-                    percentage = round(float(row["IndexWeight"]),self.rounding )
+                    # Use Decimal for precise percentage handling
+                    percentage = Decimal(str(row["IndexWeight"]))
                     ticker = self.api_client.search_ticker_by_name(name)
 
-                    if "error" in ticker:
+                    if isinstance(ticker, dict) and "error" in ticker:
                         remaining_percentage += percentage
+                        not_found.append((name, percentage))
                     else:
                         self.add_ticker(ticker, percentage)
+
+            if not_found:
+                print(f"\n⚠️  {len(not_found)} instruments not found:")
+                for name, pct in not_found:
+                    print(f"   - {name}: {pct}%")
+                print(f"   Total {remaining_percentage}% will be redistributed\n")
 
             if remaining_percentage > 0:
                 self.distribute_remaining_percentage(remaining_percentage)
 
             self.normalize_percentages()
 
-            # Print the resulting tickers and their percentages on a CSV
+            # Write debug CSV with Decimal values
             with open("pie_tickers.csv", "w", newline="") as outfile:
                 writer = csv.writer(outfile)
                 writer.writerow(["Ticker", "Percentage"])
                 for ticker, percentage in self.tickers.items():
-                    writer.writerow([ticker, percentage])
+                    writer.writerow([ticker, str(percentage)])
+            
+            print(f"Built pie with {len(self.tickers)} tickers")
+            
         except Exception as e:
             print(f"Error building pie from CSV: {e}")
+            raise
 
     def update_pie_on_trading212(self, pie_id):
+        """Update pie on Trading212 with current ticker allocations."""
         pies = self.api_client.get_pies()
         if pies and isinstance(pies, list):
             target_pie = next((pie for pie in pies if pie.get("id") == pie_id), None)
             if target_pie:
-                update_response = self.api_client.update_pie(pie_id, self.tickers)
+                # Convert Decimal tickers to API format (float with guaranteed sum=1)
+                api_shares = self.get_api_format()
+                update_response = self.api_client.update_pie(pie_id, api_shares)
                 if "error" in update_response:
                     raise Exception(f"Failed to update pie on Trading212: {update_response}")
                 elif "status" in update_response and update_response["status"] == "unchanged":
@@ -352,27 +519,36 @@ class Pie:
 
 
 class MorningstarScraper:
-    BASE_URL = "https://indexes.morningstar.com/api/index-details/related-documents?indexId=F00001JSYD&portfolioId=3270596"
+    """Scraper for Morningstar index holdings data."""
+    
+    API_BASE_URL = "https://indexes.morningstar.com/api/index-details/related-documents"
 
-    def __init__(self, currency="EUR", variant="TR", tab="overview"):
+    def __init__(self, index_id, portfolio_id, currency="EUR", variant="TR", tab="overview"):
         """
-        Initialize the scraper with default query parameters.
+        Initialize the scraper with index parameters.
+        :param index_id: The Morningstar index ID (e.g., 'F00001JSYD').
+        :param portfolio_id: The Morningstar portfolio ID (e.g., '3270596').
         :param currency: The currency parameter for the URL.
         :param variant: The variant parameter for the URL.
         :param tab: The tab parameter for the URL.
         """
+        self.index_id = index_id
+        self.portfolio_id = portfolio_id
         self.params = {
+            "indexId": index_id,
+            "portfolioId": portfolio_id,
             "currency": currency,
             "variant": variant,
             "tab": tab
         }
+        print(f"MorningstarScraper initialized for index {index_id}")
 
     def get_full_holdings_link(self):
         """
-        Fetch the HTML from the Morningstar index page and extract the Full Holdings link.
+        Fetch the holdings data from Morningstar API and extract the Full Holdings link.
         :return: The URL of the Full Holdings CSV or an error message.
         """
-        response = requests.get(self.BASE_URL, params=self.params)
+        response = requests.get(self.API_BASE_URL, params=self.params)
 
         if response.status_code != 200:
             return {"error": response.status_code, "message": "Failed to fetch the page."}
@@ -405,9 +581,6 @@ class MorningstarScraper:
         :param output_file: The output CSV file with cleaned ConstituentName values.
         :return: Success message or an error message.
         """
-        import csv
-        import string
-
         strings_to_remove = ["Inc", "Corporation", "Corp", "Common Stock", "Ltd", "NV ", "PLC", "S.A.", " Bearer Form", "Stocks", "Shares", "Holding"]
         punctuation_table = str.maketrans("", "", string.punctuation)
         print(f"Cleaning CSV file: {csv_file}")
@@ -422,8 +595,8 @@ class MorningstarScraper:
                 for row in reader:
                     original_name = row["ConstituentName"]
                     cleaned_name = original_name
-                    for string in strings_to_remove:
-                        cleaned_name = cleaned_name.replace(string, "")
+                    for s in strings_to_remove:
+                        cleaned_name = cleaned_name.replace(s, "")
                     cleaned_name = cleaned_name.translate(punctuation_table)
                     row["ConstituentName"] = cleaned_name.strip().lower()
                     writer.writerow(row)
@@ -438,8 +611,6 @@ class MorningstarScraper:
         :param csv_file: The input CSV file containing the holdings.
         :return: A list of ConstituentName values.
         """
-        import csv
-
         try:
             with open(csv_file, "r") as infile:
                 reader = csv.DictReader(infile)
@@ -450,95 +621,184 @@ class MorningstarScraper:
 
 
 
-# Example usage
+def get_pie_sections(config):
+    """Get all pie configuration sections from config."""
+    return [s for s in config.sections() if s.startswith('Pie_')]
+
+
+def load_ticker_overrides(config):
+    """Load ticker overrides from config."""
+    overrides = {}
+    if config.has_section('TickerOverrides'):
+        for name, ticker in config.items('TickerOverrides'):
+            overrides[name.lower().strip()] = ticker.strip()
+    return overrides
+
+
+def update_pie_from_index(config, pie_section, api_client):
+    """
+    Update a single pie from its configured Morningstar index.
+    
+    :param config: ConfigParser object with configuration
+    :param pie_section: Name of the pie section (e.g., 'Pie_Semiconductors')
+    :param api_client: Trading212API client instance
+    """
+    # Get pie configuration
+    pie_id = int(config.get(pie_section, 'pie_id'))
+    index_id = config.get(pie_section, 'index_id')
+    portfolio_id = config.get(pie_section, 'portfolio_id')
+    pie_name = config.get(pie_section, 'name', fallback=pie_section)
+    
+    # Get decimal precision from settings
+    decimal_precision = config.getint('Settings', 'decimal_precision', fallback=4)
+    
+    print(f"\n{'='*60}")
+    print(f"Updating pie: {pie_name}")
+    print(f"Pie ID: {pie_id}")
+    print(f"Index ID: {index_id}")
+    print(f"Decimal precision: {decimal_precision}")
+    print(f"{'='*60}\n")
+    
+    # Initialize scraper with index parameters
+    scraper = MorningstarScraper(index_id=index_id, portfolio_id=portfolio_id)
+    
+    # Fetch holdings
+    full_holdings_link = scraper.get_full_holdings_link()
+    
+    if isinstance(full_holdings_link, dict) and "error" in full_holdings_link:
+        print(f"Error fetching Full Holdings link: {full_holdings_link}")
+        return False
+    
+    # Download and clean holdings
+    scraper.download_csv(full_holdings_link)
+    scraper.clean_constituent_names()
+    
+    # Build and update pie
+    pie = Pie(api_client, decimal_precision=decimal_precision)
+    pie.build_from_csv("cleaned_holdings.csv")
+    pie.update_pie_on_trading212(pie_id)
+    
+    print(f"\n✅ Pie '{pie_name}' update completed\n")
+    return True
+
+
+def list_available_pies(config):
+    """List all configured pies."""
+    pie_sections = get_pie_sections(config)
+    
+    if not pie_sections:
+        print("No pies configured in config.ini")
+        print("Add sections like [Pie_Semiconductors] with pie_id, index_id, portfolio_id")
+        return
+    
+    print("\nAvailable pies:")
+    print("-" * 40)
+    for section in pie_sections:
+        name = config.get(section, 'name', fallback=section.replace('Pie_', ''))
+        pie_id = config.get(section, 'pie_id')
+        index_id = config.get(section, 'index_id')
+        print(f"  {name}")
+        print(f"    Pie ID: {pie_id}")
+        print(f"    Index ID: {index_id}")
+        print()
+
+
+# Main entry point
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Trading212 and Morningstar Utilities")
-    parser.add_argument("--update_pie", action="store_true", help="Download the Full Holdings CSV from Morningstar.")
-    parser.add_argument("--test_pie", action="store_true", help="Download the Full Holdings CSV from Morningstar.")
+    parser = argparse.ArgumentParser(
+        description="Trading212 Pie Manager - Update pies from Morningstar indexes",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python t212.py --pie Semiconductors     Update the Semiconductors pie
+  python t212.py --pie all                Update all configured pies
+  python t212.py --list                   List available pies
+  python t212.py --pie Semiconductors --demo  Test with demo API
+        """
+    )
+    parser.add_argument("--pie", type=str, help="Name of pie to update (e.g., 'Semiconductors') or 'all' for all pies")
+    parser.add_argument("--list", action="store_true", help="List all configured pies")
+    parser.add_argument("--demo", action="store_true", help="Use demo API (overrides config)")
+    parser.add_argument("--no-telegram", action="store_true", help="Disable Telegram notifications (overrides config)")
     args = parser.parse_args()
 
     # Load configuration from config file
     config = configparser.ConfigParser()
     config.read('config.ini')
+    
+    # Handle --list
+    if args.list:
+        list_available_pies(config)
+        exit(0)
+    
+    # Require --pie argument if not listing
+    if not args.pie:
+        parser.print_help()
+        print("\n⚠️  Please specify a pie to update with --pie <name> or use --list to see available pies")
+        exit(1)
 
-    auth_token = config.get('Trading212', 'auth_token')
-    pie_id = int(config.get('Trading212', 'pie_id'))
-    telegramtoken = config.get('Telegram', 'bot_token')
-    telegramchatid = config.get('Telegram', 'chat_id')
-
-    # Initialize API client with auth_token
-    api_client = Trading212API(auth_token, telegram_token=telegramtoken, telegram_chat_id=telegramchatid)
-    scraper = MorningstarScraper()
-
-    #if args.update_pie:
-    full_holdings_link = scraper.get_full_holdings_link()
-
-    if isinstance(full_holdings_link, dict) and "error" in full_holdings_link:
-        print("Error fetching Full Holdings link:", full_holdings_link)
+    # Load settings
+    use_demo = args.demo or config.getboolean('Settings', 'use_demo', fallback=False)
+    telegram_enabled = not args.no_telegram and config.getboolean('Settings', 'telegram_enabled', fallback=True)
+    
+    # Get auth token based on mode
+    if use_demo:
+        auth_token = config.get('Trading212', 'demo_auth_token')
+        if auth_token == 'YOUR_DEMO_TOKEN_HERE':
+            print("❌ Demo token not configured. Please set demo_auth_token in config.ini")
+            exit(1)
     else:
-        download_response = scraper.download_csv(full_holdings_link)
-        download_response = scraper.clean_constituent_names()
-        names = scraper.get_constituent_names()
-        #print(names)
-
-        # Search for constituent names in Trading212 instruments
-        for name in names:
-            ticker = api_client.search_ticker_by_name(name)
-            if "error" in ticker:
-                print(f"Error finding ticker for {name}: {ticker}")
+        auth_token = config.get('Trading212', 'live_auth_token')
+    
+    # Get telegram config
+    telegram_token = config.get('Telegram', 'bot_token', fallback=None)
+    telegram_chat_id = config.get('Telegram', 'chat_id', fallback=None)
+    
+    # Load ticker overrides
+    ticker_overrides = load_ticker_overrides(config)
+    if ticker_overrides:
+        print(f"Loaded {len(ticker_overrides)} ticker overrides")
+    
+    # Initialize API client
+    api_client = Trading212API(
+        auth_token=auth_token,
+        telegram_token=telegram_token,
+        telegram_chat_id=telegram_chat_id,
+        use_demo=use_demo,
+        telegram_enabled=telegram_enabled,
+        ticker_overrides=ticker_overrides
+    )
+    
+    # Determine which pies to update
+    pie_sections = get_pie_sections(config)
+    
+    if args.pie.lower() == 'all':
+        # Update all pies
+        pies_to_update = pie_sections
+    else:
+        # Find the specific pie section
+        target_section = f"Pie_{args.pie}"
+        if target_section not in pie_sections:
+            # Try case-insensitive match
+            for section in pie_sections:
+                if section.lower() == target_section.lower():
+                    target_section = section
+                    break
             else:
-                print(f"Ticker for {name}: {ticker}")
-
-        # Create a Pie instance and build it from the CSV
-        pie = Pie(api_client)
-        pie.build_from_csv("cleaned_holdings.csv")
-        pie.update_pie_on_trading212(pie_id)
-
-        # Print the resulting tickers and their percentages
-        #full_percentage = sum(pie.tickers.values())
-        #print(f"Full percentage: {full_percentage}")
-        #print("Generated Pie:")
-        #for ticker, percentage in pie.tickers.items():
-        #    print(f"{ticker}: {percentage}")
-    #elif args.test_pie:
-#
-    #    # Fetch and print pies
-    #    pies = api_client.get_pies()
-    #    print(pies)
-#
-    #    # Fetch and print instruments
-    #    instruments = api_client.get_instruments(store='json')
-#
-    #    # Fetch and search for a ticker by name
-    #    ticker = api_client.search_ticker_by_name("Apple")
-    #    print(ticker)
-#
-    #    # Fetch the first pie
-    #    pies = api_client.get_pies()
-    #    if pies and isinstance(pies, list):  # Ensure pies is a list
-    #        if len(pies) > 0:
-    #            first_pie_id = pies[0].get("id")
-#
-    #            # Use search_ticker_by_name to get tickers for Apple and Nvidia
-    #            apple_ticker = api_client.search_ticker_by_name("Apple")
-    #            nvidia_ticker = api_client.search_ticker_by_name("Nvidia")
-#
-    #            if "error" in apple_ticker or "error" in nvidia_ticker:
-    #                print("Error fetching tickers:", apple_ticker, nvidia_ticker)
-    #            else:
-    #                # Define the instrument shares for Apple and Nvidia
-    #                instrument_shares = {
-    #                    apple_ticker: 0.5,
-    #                    nvidia_ticker: 0.5
-    #                }
-#
-    #                # Update the first pie with the new instruments
-    #                if first_pie_id:
-    #                    update_response = api_client.update_pie(first_pie_id, instrument_shares)
-    #                    print(update_response)
-    #                else:
-    #                    print("First pie ID not found.")
-    #        else:
-    #            print("Pies list is empty.")
-    #    else:
-    #        print("Failed to fetch pies or invalid response format.")
+                print(f"❌ Pie '{args.pie}' not found in config.ini")
+                list_available_pies(config)
+                exit(1)
+        pies_to_update = [target_section]
+    
+    # Update pies
+    success_count = 0
+    for pie_section in pies_to_update:
+        try:
+            if update_pie_from_index(config, pie_section, api_client):
+                success_count += 1
+        except Exception as e:
+            print(f"❌ Error updating {pie_section}: {e}")
+    
+    print(f"\n{'='*60}")
+    print(f"Completed: {success_count}/{len(pies_to_update)} pies updated successfully")
+    print(f"{'='*60}")

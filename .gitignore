@@ -1,0 +1,6 @@
+**.csv
+log
+**.json
+venv/**
+cron/**
+__pycache__/**
